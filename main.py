@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urlparse
@@ -13,21 +14,17 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (
-    CallbackQuery,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-)
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from FunPayAPI import Account, Runner, enums
 
 logging.basicConfig(level=logging.INFO)
+logging.info("BOOT_MAIN_PY_FIXED")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-FUNPAY_GOLDEN_KEY = os.environ["FUNPAY_GOLDEN_KEY"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
+FUNPAY_GOLDEN_KEY = os.environ["FUNPAY_GOLDEN_KEY"].strip()
+ADMIN_ID = int(os.environ["ADMIN_ID"].strip())
 
-DATA_DIR = Path(os.environ.get("DATA_DIR", "."))
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/app/data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = DATA_DIR / "autosmm_config.json"
 
@@ -35,17 +32,8 @@ DEFAULT_TWIBOOST_URL = "https://twiboost.com/api/v2"
 DEFAULT_TIKTOK_LIKES_SERVICE = 5379
 
 DEFAULT_DOMAINS = [
-    "t.me",
-    "vk.com",
-    "instagram.com",
-    "tiktok.com",
-    "youtube.com",
-    "youtu.be",
-    "twitch.tv",
-    "twitter.com",
-    "x.com",
-    "vt.tiktok.com",
-    "vm.tiktok.com",
+    "t.me", "vk.com", "instagram.com", "tiktok.com", "youtube.com",
+    "youtu.be", "twitch.tv", "twitter.com", "x.com", "vt.tiktok.com", "vm.tiktok.com",
 ]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -61,13 +49,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "wait_hours": 24,
         "poll_sec": 300,
         "domains": DEFAULT_DOMAINS,
-        "maps": [
-            {
-                "match": "tiktok",
-                "service": DEFAULT_TIKTOK_LIKES_SERVICE,
-                "mult": 1.0,
-            }
-        ],
+        "maps": [{"match": "tiktok", "service": DEFAULT_TIKTOK_LIKES_SERVICE, "mult": 1.0}],
         "messages": {
             "after_payment": "Спасибо за оплату! Пришлите ссылку на цель накрутки (https://...).",
             "after_confirmation": "Заказ создан у поставщика. ID: {provider_order_id}. Проверить статус: !прогресс",
@@ -75,46 +57,42 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "failure": "Заказ не выполнен. Средства будут возвращены.",
         },
     },
-    "waiting": {},      # chat_id -> dict
-    "active": {},       # chat_id -> dict
-    "orders": [],       # list of order dicts
-    "seen_orders": [],  # list of order_id str
+    "waiting": {},
+    "active": {},
+    "orders": [],
+    "seen_orders": [],
 }
+
+config_lock = threading.Lock()
+
+
+def save_config(cfg: Dict[str, Any]) -> None:
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(CONFIG_PATH)
 
 
 def load_config() -> Dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
     if not CONFIG_PATH.exists():
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         save_config(cfg)
         return cfg
     try:
         raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raw = {}
-    except Exception:
-        raw = {}
-
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    for k, v in raw.items():
-        if k == "autosmm" and isinstance(v, dict):
-            cfg["autosmm"].update(v)
-            if isinstance(v.get("messages"), dict):
-                cfg["autosmm"]["messages"].update(v["messages"])
-        else:
-            cfg[k] = v
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k == "autosmm" and isinstance(v, dict):
+                    cfg["autosmm"].update(v)
+                    if isinstance(v.get("messages"), dict):
+                        cfg["autosmm"]["messages"].update(v["messages"])
+                else:
+                    cfg[k] = v
+    except Exception as exc:
+        logging.warning("Config load error: %s", exc)
     return cfg
 
 
 config: Dict[str, Any] = load_config()
-config_lock = threading.Lock()
-
-
-def save_config(cfg: Optional[Dict[str, Any]] = None) -> None:
-    target = cfg if cfg is not None else config
-    tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(target, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(CONFIG_PATH)
-
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -145,15 +123,14 @@ def fill_vars(template: str, vars_map: Dict[str, Any]) -> str:
 
 
 def extract_valid_link(text: str, domains: List[str]) -> Optional[str]:
-    matches = re.findall(r"https?://[^\s<>"]+", text or "", flags=re.IGNORECASE)
+    matches = re.findall(r"https?://\S+", text or "", flags=re.IGNORECASE)
     allowed = [d.strip().lower().lstrip(".") for d in domains if d.strip()]
     for raw_url in matches:
-        url = raw_url.rstrip(".,);]")
+        url = raw_url.rstrip(".,);]>\"'")
         try:
-            parsed = urlparse(url)
+            host = (urlparse(url).hostname or "").lower()
         except Exception:
             continue
-        host = (parsed.hostname or "").lower()
         if not host:
             continue
         for dom in allowed:
@@ -226,10 +203,7 @@ def get_funpay_balance_safe(acc: Account) -> str:
 def notify_admin_sync(text: str) -> None:
     if loop is None:
         return
-    asyncio.run_coroutine_threadsafe(
-        bot.send_message(chat_id=ADMIN_ID, text=text),
-        loop,
-    )
+    asyncio.run_coroutine_threadsafe(bot.send_message(chat_id=ADMIN_ID, text=text), loop)
 
 
 async def twiboost_request(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -237,14 +211,11 @@ async def twiboost_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         smm = config["autosmm"]
         api_url = (smm.get("api_url") or DEFAULT_TWIBOOST_URL).strip()
         api_key = (smm.get("api_key") or "").strip()
-
     if not api_key:
         return {"error": "API-ключ Twiboost не задан"}
-
     form_data = {"key": api_key}
     for k, v in payload.items():
         form_data[k] = str(v)
-
     timeout = aiohttp.ClientTimeout(total=20)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -263,13 +234,6 @@ async def twiboost_request(payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"error": str(exc)}
 
 
-def run_coro_sync(coro: Any) -> Any:
-    if loop is None:
-        return None
-    fut = asyncio.run_coroutine_threadsafe(coro, loop)
-    return fut.result(timeout=30)
-
-
 def funpay_refund_safe(order_id: str) -> bool:
     acc = funpay_account
     if acc is None:
@@ -285,18 +249,16 @@ def funpay_refund_safe(order_id: str) -> bool:
 
 
 def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="📊 Статус", callback_data="status"),
-                InlineKeyboardButton(text="🔌 AutoSMM / Twiboost", callback_data="smm_menu"),
-            ],
-            [
-                InlineKeyboardButton(text="✏️ Приветствие", callback_data="edit_greeting"),
-                InlineKeyboardButton(text="🔄 Сброс чатов", callback_data="reset_chats"),
-            ],
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="📊 Статус", callback_data="status"),
+            InlineKeyboardButton(text="🔌 AutoSMM / Twiboost", callback_data="smm_menu"),
+        ],
+        [
+            InlineKeyboardButton(text="✏️ Приветствие", callback_data="edit_greeting"),
+            InlineKeyboardButton(text="🔄 Сброс чатов", callback_data="reset_chats"),
+        ],
+    ])
 
 
 def smm_menu_kb() -> InlineKeyboardMarkup:
@@ -306,46 +268,29 @@ def smm_menu_kb() -> InlineKeyboardMarkup:
         confirm = bool(smm.get("confirm_link", True))
         refund = bool(smm.get("auto_refund", True))
         has_key = bool((smm.get("api_key") or "").strip())
-
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text=("🟢 AutoSMM: ВКЛ" if enabled else "🔴 AutoSMM: ВЫКЛ"),
-                    callback_data="smm_toggle",
-                ),
-                InlineKeyboardButton(
-                    text=("🔑 API: задан" if has_key else "🔑 API: не задан"),
-                    callback_data="smm_set_key",
-                ),
-            ],
-            [
-                InlineKeyboardButton(text="💰 Баланс Twiboost", callback_data="smm_balance"),
-                InlineKeyboardButton(text="🎬 ID услуги (5379)", callback_data="smm_set_service"),
-            ],
-            [
-                InlineKeyboardButton(text="🔗 Привязки лотов", callback_data="smm_maps"),
-                InlineKeyboardButton(text="📦 Заказы SMM", callback_data="smm_orders"),
-            ],
-            [
-                InlineKeyboardButton(
-                    text=("✅ Подтверждать ссылку" if confirm else "☑️ Без подтверждения"),
-                    callback_data="smm_toggle_confirm",
-                ),
-                InlineKeyboardButton(
-                    text=("💸 Автовозврат: ВКЛ" if refund else "💸 Автовозврат: ВЫКЛ"),
-                    callback_data="smm_toggle_refund",
-                ),
-            ],
-            [InlineKeyboardButton(text="◀️ В меню", callback_data="menu")],
-        ]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=("🟢 AutoSMM: ВКЛ" if enabled else "🔴 AutoSMM: ВЫКЛ"), callback_data="smm_toggle"),
+            InlineKeyboardButton(text=("🔑 API: задан" if has_key else "🔑 API: не задан"), callback_data="smm_set_key"),
+        ],
+        [
+            InlineKeyboardButton(text="💰 Баланс Twiboost", callback_data="smm_balance"),
+            InlineKeyboardButton(text="🎬 ID услуги (5379)", callback_data="smm_set_service"),
+        ],
+        [
+            InlineKeyboardButton(text="🔗 Привязки лотов", callback_data="smm_maps"),
+            InlineKeyboardButton(text="📦 Заказы SMM", callback_data="smm_orders"),
+        ],
+        [
+            InlineKeyboardButton(text=("✅ Подтверждать ссылку" if confirm else "☑️ Без подтверждения"), callback_data="smm_toggle_confirm"),
+            InlineKeyboardButton(text=("💸 Автовозврат: ВКЛ" if refund else "💸 Автовозврат: ВЫКЛ"), callback_data="smm_toggle_refund"),
+        ],
+        [InlineKeyboardButton(text="◀️ В меню", callback_data="menu")],
+    ])
 
 
 def back_menu_kb(target: str = "menu") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data=target)]]
-    )
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Назад", callback_data=target)]])
 
 
 def format_status_text() -> str:
@@ -360,8 +305,7 @@ def format_status_text() -> str:
         has_key = bool((smm.get("api_key") or "").strip())
         service_id = smm.get("default_service", DEFAULT_TIKTOK_LIKES_SERVICE)
         enabled = bool(smm.get("enabled", True))
-    return "
-".join([
+    return "\n".join([
         "📊 <b>Статус системы</b>",
         "",
         f"FunPay: <b>{username}</b> (баланс: {balance})",
@@ -384,79 +328,48 @@ def handle_new_order_sync(order_id: str, chat_id: str, buyer_name: str, title: s
         seen.append(order_id)
         if len(seen) > 1000:
             config["seen_orders"] = seen[-1000:]
-
         matched = match_map(title, lot_id, smm.get("maps", []))
         if not matched:
-            save_config()
+            save_config(config)
             return
-
         service_id = int(matched.get("service") or smm.get("default_service") or DEFAULT_TIKTOK_LIKES_SERVICE)
         mult = float(matched.get("mult") or 1.0)
         qty = max(1, int(round(amount * mult)))
-
         active_map = config.setdefault("active", {})
         waiting_map = config.setdefault("waiting", {})
-
         if chat_id and chat_id in active_map:
-            save_config()
+            save_config(config)
             if funpay_account is not None:
-                funpay_account.send_message(
-                    int(chat_id),
-                    "У вас уже есть активный заказ в обработке. Проверить статус: !прогресс",
-                )
+                funpay_account.send_message(int(chat_id), "У вас уже есть активный заказ в обработке. Проверить статус: !прогресс")
             return
-
         waiting_map[chat_id] = {
-            "order_id": order_id,
-            "buyer": buyer_name,
-            "service": service_id,
-            "qty": qty,
-            "price": price,
-            "title": title,
-            "confirm": False,
-            "link": "",
-            "ts": asyncio.get_running_loop().time() if loop else 0,
-            "created_unix": __import__("time").time(),
+            "order_id": order_id, "buyer": buyer_name, "service": service_id, "qty": qty,
+            "price": price, "title": title, "confirm": False, "link": "", "created_unix": time.time(),
         }
         after_payment_msg = smm["messages"].get("after_payment") or DEFAULT_CONFIG["autosmm"]["messages"]["after_payment"]
-        save_config()
-
+        save_config(config)
     if funpay_account is not None and chat_id:
         try:
             funpay_account.send_message(int(chat_id), after_payment_msg)
         except Exception as exc:
             logging.warning("Failed to send link request: %s", exc)
-    notify_admin_sync(
-        f"🛒 AutoSMM: заказ #{order_id} ({buyer_name}, {qty} шт., услуга {service_id}) — ждём ссылку."
-    )
+    notify_admin_sync(f"🛒 AutoSMM: заказ #{order_id} ({buyer_name}, {qty} шт., услуга {service_id}) — ждём ссылку.")
 
 
 async def place_twiboost_order(chat_id: str, wait_item: Dict[str, Any], link: str) -> None:
     service_id = int(wait_item.get("service") or DEFAULT_TIKTOK_LIKES_SERVICE)
     qty = max(1, int(wait_item.get("qty") or 1))
     order_id = str(wait_item.get("order_id") or "")
-
-    res = await twiboost_request({
-        "action": "add",
-        "service": service_id,
-        "link": link,
-        "quantity": qty,
-    })
-
+    res = await twiboost_request({"action": "add", "service": service_id, "link": link, "quantity": qty})
     if res.get("rate"):
         with config_lock:
             wait_item["link"] = link
-            wait_item["retry_at"] = __import__("time").time() + 120
+            wait_item["retry_at"] = time.time() + 120
             config["waiting"][chat_id] = wait_item
-            save_config()
+            save_config(config)
         if funpay_account is not None and chat_id:
-            await asyncio.to_thread(
-                funpay_account.send_message,
-                int(chat_id),
-                "Сервис временно перегружен, повторим запуск заказа через пару минут.",
-            )
+            await asyncio.to_thread(funpay_account.send_message, int(chat_id), "Сервис временно перегружен, повторим запуск через пару минут.")
         return
-
     data = res.get("data") or {}
     poid = data.get("order") if isinstance(data, dict) else None
     if res.get("error") or not poid:
@@ -465,53 +378,25 @@ async def place_twiboost_order(chat_id: str, wait_item: Dict[str, Any], link: st
             config["waiting"].pop(chat_id, None)
             auto_refund = bool(config["autosmm"].get("auto_refund", True))
             fail_msg = config["autosmm"]["messages"].get("failure") or DEFAULT_CONFIG["autosmm"]["messages"]["failure"]
-            save_config()
+            save_config(config)
         if funpay_account is not None and chat_id:
             await asyncio.to_thread(funpay_account.send_message, int(chat_id), fail_msg)
-        if auto_refund and order_id:
-            refunded = await asyncio.to_thread(funpay_refund_safe, order_id)
-            notify_admin_sync(
-                f"❌ Twiboost ошибка по заказу #{order_id}: {err_msg}
-Возврат: {'выполнен' if refunded else 'нужен вручную'}"
-            )
-        else:
-            notify_admin_sync(f"❌ Twiboost ошибка по заказу #{order_id}: {err_msg}")
+        refunded = await asyncio.to_thread(funpay_refund_safe, order_id) if (auto_refund and order_id) else False
+        notify_admin_sync(f"❌ Twiboost ошибка по заказу #{order_id}: {err_msg}\nВозврат: {'выполнен' if refunded else 'нужен вручную'}")
         return
-
     with config_lock:
         config["waiting"].pop(chat_id, None)
-        config["active"][chat_id] = {
-            "order_id": order_id,
-            "poid": poid,
-            "service": service_id,
-            "qty": qty,
-            "link": link,
-            "created": __import__("time").time(),
-        }
+        config["active"][chat_id] = {"order_id": order_id, "poid": poid, "service": service_id, "qty": qty, "link": link, "created": time.time()}
         orders_list = config.setdefault("orders", [])
-        orders_list.append({
-            "order_id": order_id,
-            "chat_id": chat_id,
-            "buyer": wait_item.get("buyer", ""),
-            "poid": poid,
-            "service": service_id,
-            "qty": qty,
-            "price": wait_item.get("price", 0),
-            "link": link,
-            "status": "in_progress",
-            "created": __import__("time").time(),
-        })
+        orders_list.append({"order_id": order_id, "chat_id": chat_id, "buyer": wait_item.get("buyer", ""), "poid": poid, "service": service_id, "qty": qty, "price": wait_item.get("price", 0), "link": link, "status": "in_progress", "created": time.time()})
         if len(orders_list) > 500:
             config["orders"] = orders_list[-500:]
         msg_tpl = config["autosmm"]["messages"].get("after_confirmation") or DEFAULT_CONFIG["autosmm"]["messages"]["after_confirmation"]
-        save_config()
-
+        save_config(config)
     reply_text = fill_vars(msg_tpl, {"provider_order_id": poid})
     if funpay_account is not None and chat_id:
         await asyncio.to_thread(funpay_account.send_message, int(chat_id), reply_text)
-    notify_admin_sync(
-        f"✅ Создан заказ в Twiboost: #{poid} (FunPay #{order_id}, услуга {service_id}, {qty} шт.)"
-    )
+    notify_admin_sync(f"✅ Создан заказ в Twiboost: #{poid} (FunPay #{order_id}, услуга {service_id}, {qty} шт.)")
 
 
 async def handle_buyer_message_async(chat_id: str, buyer_name: str, text: str) -> None:
@@ -528,19 +413,10 @@ async def handle_buyer_message_async(chat_id: str, buyer_name: str, text: str) -
         if st.get("error") or not data:
             reply = f"Заказ #{act['order_id']} в работе (ID Twiboost: {act['poid']})."
         else:
-            reply = (
-                f"Прогресс заказа #{act['order_id']}
-"
-                f"ID Twiboost: {act['poid']}
-"
-                f"Статус: {data.get('status', '?')}
-"
-                f"Осталось: {data.get('remains', '?')}"
-            )
+            reply = f"Прогресс #{act['order_id']} | ID: {act['poid']} | Статус: {data.get('status', '?')} | Осталось: {data.get('remains', '?')}"
         if funpay_account is not None:
             await asyncio.to_thread(funpay_account.send_message, int(chat_id), reply)
         return
-
     with config_lock:
         if not config["autosmm"].get("enabled", True):
             return
@@ -549,7 +425,6 @@ async def handle_buyer_message_async(chat_id: str, buyer_name: str, text: str) -
             return
         confirm_enabled = bool(config["autosmm"].get("confirm_link", True))
         domains = list(config["autosmm"].get("domains") or DEFAULT_DOMAINS)
-
     if wait_item.get("confirm"):
         if low in {"+", "да", "yes", "ок", "ok"}:
             await place_twiboost_order(chat_id, wait_item, wait_item["link"])
@@ -559,47 +434,35 @@ async def handle_buyer_message_async(chat_id: str, buyer_name: str, text: str) -
             with config_lock:
                 config["waiting"].pop(chat_id, None)
                 auto_refund = bool(config["autosmm"].get("auto_refund", True))
-                save_config()
+                save_config(config)
             if funpay_account is not None:
                 await asyncio.to_thread(funpay_account.send_message, int(chat_id), "Заказ отменён. Средства будут возвращены.")
             if auto_refund and order_id:
                 await asyncio.to_thread(funpay_refund_safe, order_id)
             return
-
     link = extract_valid_link(text, domains)
     if not link:
         if funpay_account is not None:
-            await asyncio.to_thread(
-                funpay_account.send_message,
-                int(chat_id),
-                "Не вижу корректной ссылки. Пришлите ссылку на цель накрутки (https://...).",
-            )
+            await asyncio.to_thread(funpay_account.send_message, int(chat_id), "Не вижу корректной ссылки. Пришлите ссылку (https://...).")
         return
-
     if confirm_enabled:
         with config_lock:
             wait_item["confirm"] = True
             wait_item["link"] = link
             config["waiting"][chat_id] = wait_item
-            save_config()
+            save_config(config)
         if funpay_account is not None:
-            await asyncio.to_thread(
-                funpay_account.send_message,
-                int(chat_id),
-                f"Запускаем накрутку на:
-{link}
-Всё верно? Ответьте "+" или "-".",
-            )
+            await asyncio.to_thread(funpay_account.send_message, int(chat_id), f"Запускаем накрутку на: {link}\nВсё верно? Ответьте + или -.")
         return
-
     await place_twiboost_order(chat_id, wait_item, link)
 
 
 async def background_autosmm_loop() -> None:
+    last_poll = 0.0
     while True:
         await asyncio.sleep(30)
         try:
-            now_ts = __import__("time").time()
+            now_ts = time.time()
             with config_lock:
                 smm = config["autosmm"]
                 if not smm.get("enabled", True):
@@ -609,8 +472,6 @@ async def background_autosmm_loop() -> None:
                 auto_refund = bool(smm.get("auto_refund", True))
                 waiting_items = list(config.get("waiting", {}).items())
                 active_items = list(config.get("active", {}).items())
-
-            # Повторная отправка отложенных по rate-limit и проверка таймаута ожидания ссылки
             for chat_id, w in waiting_items:
                 retry_at = w.get("retry_at")
                 if retry_at and now_ts >= float(retry_at) and w.get("link"):
@@ -621,20 +482,13 @@ async def background_autosmm_loop() -> None:
                     order_id = str(w.get("order_id") or "")
                     with config_lock:
                         config["waiting"].pop(chat_id, None)
-                        save_config()
+                        save_config(config)
                     if funpay_account is not None:
-                        await asyncio.to_thread(
-                            funpay_account.send_message,
-                            int(chat_id),
-                            "Время на отправку ссылки истекло. Средства будут возвращены.",
-                        )
+                        await asyncio.to_thread(funpay_account.send_message, int(chat_id), "Время на отправку ссылки истекло.")
                     if auto_refund and order_id:
                         await asyncio.to_thread(funpay_refund_safe, order_id)
-
-            # Проверка статусов активных заказов раз в poll_sec
-            last_poll = getattr(background_autosmm_loop, "_last_poll", 0.0)
             if now_ts - last_poll >= poll_sec:
-                setattr(background_autosmm_loop, "_last_poll", now_ts)
+                last_poll = now_ts
                 for chat_id, act in active_items:
                     st = await twiboost_request({"action": "status", "order": act["poid"]})
                     data = st.get("data")
@@ -650,109 +504,73 @@ async def background_autosmm_loop() -> None:
                                 rec["status"] = verdict
                                 break
                         msg_tpl = config["autosmm"]["messages"].get(verdict) or DEFAULT_CONFIG["autosmm"]["messages"][verdict]
-                        save_config()
+                        save_config(config)
                     reply = fill_vars(msg_tpl, {"provider_order_id": act["poid"]})
                     if funpay_account is not None:
                         await asyncio.to_thread(funpay_account.send_message, int(chat_id), reply)
                     if verdict == "failure" and auto_refund and act.get("order_id"):
                         await asyncio.to_thread(funpay_refund_safe, str(act["order_id"]))
-                    notify_admin_sync(
-                        f"📦 Заказ Twiboost #{act['poid']} (FunPay #{act.get('order_id')}): {verdict}"
-                    )
+                    notify_admin_sync(f"📦 Заказ Twiboost #{act['poid']} (FunPay #{act.get('order_id')}): {verdict}")
         except Exception as exc:
             logging.warning("AutoSMM background loop error: %s", exc)
 
 
 def funpay_worker() -> None:
     global funpay_account
-    acc = Account(FUNPAY_GOLDEN_KEY).get()
-    funpay_account = acc
-    balance_text = get_funpay_balance_safe(acc)
-    notify_admin_sync(
-        "
-".join([
-            f"✅ FunPay подключён: {acc.username}",
-            f"Баланс: {balance_text}",
-        ])
-    )
-
-    runner = Runner(acc)
-    for event in runner.listen(requests_delay=4):
-        if event.type is enums.EventTypes.NEW_MESSAGE:
-            msg = event.message
-            if msg.author_id == acc.id:
-                continue
-
-            chat_id = int(msg.chat_id)
-            chat_key = str(chat_id)
-            buyer_name = msg.author or "покупатель"
-            text = msg.text or ""
-
-            with config_lock:
-                welcomed: Set[str] = set(config.get("welcomed_chats", []))
-                greeting_tpl = config.get("greeting_template") or DEFAULT_CONFIG["greeting_template"]
-                should_greet = chat_key not in welcomed
-                if should_greet:
-                    welcomed.add(chat_key)
-                    config["welcomed_chats"] = sorted(welcomed)
-                    save_config()
-
-            if should_greet:
-                greeting = format_greeting(greeting_tpl, buyer_name)
-                try:
-                    acc.send_message(chat_id, greeting)
-                except Exception as exc:
-                    logging.warning("Greeting send error: %s", exc)
-                notify_admin_sync(
-                    "
-".join([
-                        f"👋 Первый контакт в чате с {buyer_name}:",
-                        f"Клиент: {text}",
-                        f"Бот: {greeting}",
-                    ])
-                )
-            else:
-                notify_admin_sync(f"✉️ Новое сообщение от {buyer_name}: {text}")
-
-            if loop is not None:
-                asyncio.run_coroutine_threadsafe(
-                    handle_buyer_message_async(chat_key, buyer_name, text),
-                    loop,
-                )
-
-        elif event.type is enums.EventTypes.NEW_ORDER:
-            order = event.order
-            order_id = str(order.id)
-            buyer_name = str(getattr(order, "buyer_username", "") or "")
-            title = str(getattr(order, "description", "") or "")
-            price = float(getattr(order, "price", 0) or 0)
-            amount = int(getattr(order, "amount", 1) or 1)
-            chat_id = str(getattr(order, "chat_id", "") or "")
-            lot_id = str(getattr(order, "lot_id", "") or "")
-
-            notify_admin_sync(
-                "
-".join([
-                    f"🛒 Новый заказ #{order_id}",
-                    f"Покупатель: {buyer_name}",
-                    f"Товар: {title}",
-                    f"Сумма: {price} ₽",
-                ])
-            )
-            if loop is not None:
-                asyncio.run_coroutine_threadsafe(
-                    asyncio.to_thread(
-                        handle_new_order_sync,
-                        order_id,
-                        chat_id,
-                        buyer_name,
-                        title,
-                        amount,
-                        price,
-                        lot_id,
-                    ),
-                    loop,
-                )
+    while True:
+        try:
+            acc = Account(FUNPAY_GOLDEN_KEY).get()
+            funpay_account = acc
+            balance_text = get_funpay_balance_safe(acc)
+            notify_admin_sync(f"✅ FunPay подключён: {acc.username}\nБаланс: {balance_text}")
+            runner = Runner(acc)
+            for event in runner.listen(requests_delay=4):
+                if event.type is enums.EventTypes.NEW_MESSAGE:
+                    msg = event.message
+                    if msg.author_id == acc.id:
+                        continue
+                    chat_id = int(msg.chat_id)
+                    chat_key = str(chat_id)
+                    buyer_name = msg.author or "покупатель"
+                    text = msg.text or ""
+                    with config_lock:
+                        welcomed: Set[str] = set(config.get("welcomed_chats", []))
+                        greeting_tpl = config.get("greeting_template") or DEFAULT_CONFIG["greeting_template"]
+                        should_greet = chat_key not in welcomed
+                        if should_greet:
+                            welcomed.add(chat_key)
+                            config["welcomed_chats"] = sorted(welcomed)
+                            save_config(config)
+                    if should_greet:
+                        greeting = format_greeting(greeting_tpl, buyer_name)
+                        try:
+                            acc.send_message(chat_id, greeting)
+                        except Exception as exc:
+                            logging.warning("Greeting send error: %s", exc)
+                        notify_admin_sync(f"👋 Первый контакт с {buyer_name}\nКлиент: {text}\nБот: {greeting}")
+                    else:
+                        notify_admin_sync(f"✉️ {buyer_name}: {text}")
+                    if loop is not None:
+                        asyncio.run_coroutine_threadsafe(handle_buyer_message_async(chat_key, buyer_name, text), loop)
+                elif event.type is enums.EventTypes.NEW_ORDER:
+                    order = event.order
+                    order_id = str(order.id)
+                    buyer_name = str(getattr(order, "buyer_username", "") or "")
+                    title = str(getattr(order, "description", "") or "")
+                    price = float(getattr(order, "price", 0) or 0)
+                    amount = int(getattr(order, "amount", 1) or 1)
+                    chat_id = str(getattr(order, "chat_id", "") or "")
+                    lot_id = str(getattr(order, "lot_id", "") or "")
+                    notify_admin_sync(f"🛒 Новый заказ #{order_id} | {buyer_name} | {title} | {price} ₽")
+                    if loop is not None:
+                        asyncio.run_coroutine_threadsafe(
+                            asyncio.to_thread(handle_new_order_sync, order_id, chat_id, buyer_name, title, amount, price, lot_id),
+                            loop,
+                        )
+        except Exception as exc:
+            logging.error("FunPay worker error (check FUNPAY_GOLDEN_KEY): %s", exc)
+            notify_admin_sync(f"⚠️ Ошибка FunPay (проверь FUNPAY_GOLDEN_KEY): {exc}")
+            time.sleep(30)
 
 
 @dp.message(Command("start"))
@@ -790,13 +608,7 @@ async def cb_edit_greeting(callback: CallbackQuery, state: FSMContext) -> None:
     with config_lock:
         tpl = config.get("greeting_template") or DEFAULT_CONFIG["greeting_template"]
     await state.set_state(AdminStates.waiting_for_greeting)
-    await callback.message.edit_text(
-        f"Отправь новый текст приветствия (поддерживается <code>[namebuy]</code>).
-
-Сейчас: <code>{tpl}</code>",
-        parse_mode="HTML",
-        reply_markup=back_menu_kb("menu"),
-    )
+    await callback.message.edit_text(f"Отправь текст приветствия ([namebuy]).\nСейчас: <code>{tpl}</code>", parse_mode="HTML", reply_markup=back_menu_kb("menu"))
     await callback.answer()
 
 
@@ -810,13 +622,9 @@ async def state_greeting(message: Message, state: FSMContext) -> None:
         return
     with config_lock:
         config["greeting_template"] = new_tpl
-        save_config()
+        save_config(config)
     await state.clear()
-    await message.answer(
-        f"✅ Приветствие сохранено.
-Пример: {format_greeting(new_tpl, 'Buyer')}",
-        reply_markup=main_menu_kb(),
-    )
+    await message.answer(f"✅ Сохранено. Пример: {format_greeting(new_tpl, 'Buyer')}", reply_markup=main_menu_kb())
 
 
 @dp.callback_query(F.data == "reset_chats")
@@ -826,8 +634,8 @@ async def cb_reset_chats(callback: CallbackQuery) -> None:
         return
     with config_lock:
         config["welcomed_chats"] = []
-        save_config()
-    await callback.answer("Список чатов очищен", show_alert=True)
+        save_config(config)
+    await callback.answer("Очищено", show_alert=True)
     await callback.message.edit_text("Список приветствованных чатов сброшен.", reply_markup=back_menu_kb("menu"))
 
 
@@ -842,46 +650,38 @@ async def cb_smm_menu(callback: CallbackQuery, state: FSMContext) -> None:
         url = smm.get("api_url", DEFAULT_TWIBOOST_URL)
         svc = smm.get("default_service", DEFAULT_TIKTOK_LIKES_SERVICE)
         key_masked = "***" + smm["api_key"][-4:] if len(smm.get("api_key", "")) >= 4 else "не задан"
-    await callback.message.edit_text(
-        f"🔌 <b>AutoSMM / Twiboost</b>
-
-URL: <code>{url}</code>
-Ключ: <code>{key_masked}</code>
-Услуга по умолчанию: <code>{svc}</code>",
-        parse_mode="HTML",
-        reply_markup=smm_menu_kb(),
-    )
+    await callback.message.edit_text(f"🔌 <b>AutoSMM / Twiboost</b>\nURL: <code>{url}</code>\nКлюч: <code>{key_masked}</code>\nУслуга: <code>{svc}</code>", parse_mode="HTML", reply_markup=smm_menu_kb())
     await callback.answer()
 
 
 @dp.callback_query(F.data == "smm_toggle")
-async def cb_smm_toggle(callback: CallbackQuery) -> None:
+async def cb_smm_toggle(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         return
     with config_lock:
         config["autosmm"]["enabled"] = not bool(config["autosmm"].get("enabled", True))
-        save_config()
-    await cb_smm_menu(callback, None)  # type: ignore[arg-type]
+        save_config(config)
+    await cb_smm_menu(callback, state)
 
 
 @dp.callback_query(F.data == "smm_toggle_confirm")
-async def cb_smm_toggle_confirm(callback: CallbackQuery) -> None:
+async def cb_smm_toggle_confirm(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         return
     with config_lock:
         config["autosmm"]["confirm_link"] = not bool(config["autosmm"].get("confirm_link", True))
-        save_config()
-    await cb_smm_menu(callback, None)  # type: ignore[arg-type]
+        save_config(config)
+    await cb_smm_menu(callback, state)
 
 
 @dp.callback_query(F.data == "smm_toggle_refund")
-async def cb_smm_toggle_refund(callback: CallbackQuery) -> None:
+async def cb_smm_toggle_refund(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         return
     with config_lock:
         config["autosmm"]["auto_refund"] = not bool(config["autosmm"].get("auto_refund", True))
-        save_config()
-    await cb_smm_menu(callback, None)  # type: ignore[arg-type]
+        save_config(config)
+    await cb_smm_menu(callback, state)
 
 
 @dp.callback_query(F.data == "smm_set_key")
@@ -889,11 +689,7 @@ async def cb_smm_set_key(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         return
     await state.set_state(AdminStates.waiting_for_api_key)
-    await callback.message.edit_text(
-        "Отправь API-ключ с сайта <b>twiboost.com</b> одним сообщением:",
-        parse_mode="HTML",
-        reply_markup=back_menu_kb("smm_menu"),
-    )
+    await callback.message.edit_text("Отправь API-ключ с <b>twiboost.com</b>:", parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
     await callback.answer()
 
 
@@ -907,7 +703,7 @@ async def state_smm_key(message: Message, state: FSMContext) -> None:
         return
     with config_lock:
         config["autosmm"]["api_key"] = key
-        save_config()
+        save_config(config)
     await state.clear()
     await message.answer("✅ API-ключ Twiboost сохранён.", reply_markup=smm_menu_kb())
 
@@ -921,7 +717,7 @@ async def cb_smm_balance(callback: CallbackQuery) -> None:
     if isinstance(data, dict) and "balance" in data:
         text = f"💰 Баланс Twiboost: <b>{data['balance']}</b> {data.get('currency', '')}"
     else:
-        text = f"⚠️ Ошибка проверки баланса: <code>{res.get('error') or data}</code>"
+        text = f"⚠️ Ошибка: <code>{res.get('error') or data}</code>"
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
     await callback.answer()
 
@@ -931,11 +727,7 @@ async def cb_smm_set_service(callback: CallbackQuery, state: FSMContext) -> None
     if not is_admin(callback.from_user.id):
         return
     await state.set_state(AdminStates.waiting_for_service_id)
-    await callback.message.edit_text(
-        "Отправь числовой ID услуги Twiboost (например, <code>5379</code> для TikTok лайков):",
-        parse_mode="HTML",
-        reply_markup=back_menu_kb("smm_menu"),
-    )
+    await callback.message.edit_text("Отправь ID услуги Twiboost (например, <code>5379</code>):", parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
     await callback.answer()
 
 
@@ -945,14 +737,14 @@ async def state_smm_service(message: Message, state: FSMContext) -> None:
         return
     raw = message.text.strip()
     if not raw.isdigit():
-        await message.answer("Нужно отправить только число, например 5379.")
+        await message.answer("Нужно число, например 5379.")
         return
     svc_id = int(raw)
     with config_lock:
         config["autosmm"]["default_service"] = svc_id
         if config["autosmm"].get("maps"):
             config["autosmm"]["maps"][0]["service"] = svc_id
-        save_config()
+        save_config(config)
     await state.clear()
     await message.answer(f"✅ ID услуги обновлён: {svc_id}", reply_markup=smm_menu_kb())
 
@@ -963,18 +755,12 @@ async def cb_smm_maps(callback: CallbackQuery, state: FSMContext) -> None:
         return
     with config_lock:
         maps = config["autosmm"].get("maps", [])
-    lines = ["🔗 <b>Привязки лотов FunPay → Twiboost</b>", ""]
-    if not maps:
-        lines.append("Привязок пока нет.")
-    else:
-        for idx, m in enumerate(maps, 1):
-            lines.append(f"{idx}. <code>{m.get('match')}</code> → услуга <code>{m.get('service')}</code> (x{m.get('mult', 1)})")
-    lines.append("")
-    lines.append("Чтобы добавить/заменить первую привязку, отправь: <code>слово_или_id_лота | id_услуги | множитель</code>")
-    lines.append("Пример: <code>tiktok | 5379 | 1</code>")
+    lines = ["🔗 <b>Привязки лотов</b>", ""]
+    for idx, m in enumerate(maps, 1):
+        lines.append(f"{idx}. <code>{m.get('match')}</code> -> <code>{m.get('service')}</code> (x{m.get('mult', 1)})")
+    lines.append("\nФормат: <code>tiktok | 5379 | 1</code>")
     await state.set_state(AdminStates.waiting_for_map_input)
-    await callback.message.edit_text("
-".join(lines), parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
+    await callback.message.edit_text("\n".join(lines), parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
     await callback.answer()
 
 
@@ -990,14 +776,10 @@ async def state_smm_map(message: Message, state: FSMContext) -> None:
     svc_id = int(parts[1])
     mult = float(parts[2]) if len(parts) >= 3 else 1.0
     with config_lock:
-        config["autosmm"].setdefault("maps", []).append({
-            "match": match_val,
-            "service": svc_id,
-            "mult": mult,
-        })
-        save_config()
+        config["autosmm"].setdefault("maps", []).append({"match": match_val, "service": svc_id, "mult": mult})
+        save_config(config)
     await state.clear()
-    await message.answer(f"✅ Привязка добавлена: {match_val} → {svc_id} (x{mult})", reply_markup=smm_menu_kb())
+    await message.answer(f"✅ Привязка добавлена: {match_val} -> {svc_id} (x{mult})", reply_markup=smm_menu_kb())
 
 
 @dp.callback_query(F.data == "smm_orders")
@@ -1011,11 +793,8 @@ async def cb_smm_orders(callback: CallbackQuery) -> None:
     else:
         lines = ["📦 <b>Последние заказы Twiboost</b>", ""]
         for o in recent:
-            lines.append(
-                f"• FP #{o.get('order_id')} → ID <code>{o.get('poid')}</code> | услуга {o.get('service')} | {o.get('qty')} шт. | {o.get('status')}"
-            )
-        text = "
-".join(lines)
+            lines.append(f"• FP #{o.get('order_id')} -> ID <code>{o.get('poid')}</code> | {o.get('service')} | {o.get('qty')} шт. | {o.get('status')}")
+        text = "\n".join(lines)
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=back_menu_kb("smm_menu"))
     await callback.answer()
 
@@ -1023,10 +802,8 @@ async def cb_smm_orders(callback: CallbackQuery) -> None:
 async def main() -> None:
     global loop
     loop = asyncio.get_running_loop()
-
     worker = threading.Thread(target=funpay_worker, daemon=True)
     worker.start()
-
     asyncio.create_task(background_autosmm_loop())
     await dp.start_polling(bot)
 
