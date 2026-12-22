@@ -25,7 +25,6 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# Хранилище автоответчика: {ключевое_слово_в_нижнем_регистре: ответ}
 auto_replies: Dict[str, str] = {
     "привет": "Привет! Сейчас отвечу, напиши свой вопрос по заказу.",
     "цена": "Актуальная цена указана в карточке лота.",
@@ -77,7 +76,6 @@ def get_delete_menu() -> InlineKeyboardMarkup:
 
 
 def get_balance_safe(acc: Account) -> str:
-    """Безопасно пытается получить баланс, не ломая работу при отсутствии атрибута."""
     bal = getattr(acc, "balance", None)
     if bal is not None:
         return f"{bal} ₽"
@@ -106,9 +104,10 @@ def funpay_worker() -> None:
     funpay_account = acc
     balance_text = get_balance_safe(acc)
     notify_admin_sync(
-        f"✅ FunPay подключён: {acc.username}\n"
-"
-        f"Баланс: {balance_text}"
+        "\n".join([
+            f"✅ FunPay подключён: {acc.username}",
+            f"Баланс: {balance_text}",
+        ])
     )
 
     runner = Runner(acc)
@@ -123,11 +122,11 @@ def funpay_worker() -> None:
             if reply:
                 acc.send_message(msg.chat_id, reply)
                 notify_admin_sync(
-                    f"🤖 Автоответ в чате с {msg.author}:
-"
-                    f"Клиент: {msg.text}
-"
-                    f"Бот: {reply}"
+                    "\n".join([
+                        f"🤖 Автоответ в чате с {msg.author}:",
+                        f"Клиент: {msg.text}",
+                        f"Бот: {reply}",
+                    ])
                 )
             else:
                 notify_admin_sync(f"✉️ Новое сообщение от {msg.author}: {msg.text}")
@@ -135,13 +134,12 @@ def funpay_worker() -> None:
         elif event.type is enums.EventTypes.NEW_ORDER:
             order = event.order
             notify_admin_sync(
-                f"🛒 Новый заказ #{order.id}
-"
-                f"Покупатель: {order.buyer_username}
-"
-                f"Товар: {order.description}
-"
-                f"Сумма: {order.price} ₽"
+                "\n".join([
+                    f"🛒 Новый заказ #{order.id}",
+                    f"Покупатель: {order.buyer_username}",
+                    f"Товар: {order.description}",
+                    f"Сумма: {order.price} ₽",
+                ])
             )
 
 
@@ -166,11 +164,11 @@ async def cmd_status(message: Message) -> None:
     acc = await asyncio.to_thread(funpay_account.get)
     balance_text = await asyncio.to_thread(get_balance_safe, acc)
     await message.answer(
-        f"Аккаунт: {acc.username}
-"
-        f"Баланс: {balance_text}
-"
-        f"Активных автоответов: {len(auto_replies)}",
+        "\n".join([
+            f"Аккаунт: {acc.username}",
+            f"Баланс: {balance_text}",
+            f"Активных автоответов: {len(auto_replies)}",
+        ]),
         reply_markup=get_back_menu(),
     )
 
@@ -184,8 +182,7 @@ async def cmd_replies(message: Message) -> None:
         return
     lines = [f"• <b>{k}</b> → {v}" for k, v in auto_replies.items()]
     await message.answer(
-        "
-".join(lines),
+        "\n".join(lines),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
     )
@@ -251,14 +248,13 @@ async def cb_status(callback: CallbackQuery) -> None:
     acc = await asyncio.to_thread(funpay_account.get)
     balance_text = await asyncio.to_thread(get_balance_safe, acc)
     await callback.message.edit_text(
-        f"📊 <b>Статус FunPay</b>
-
-"
-        f"Аккаунт: <b>{acc.username}</b>
-"
-        f"Баланс: {balance_text}
-"
-        f"Активных автоответов: {len(auto_replies)}",
+        "\n".join([
+            "📊 <b>Статус FunPay</b>",
+            "",
+            f"Аккаунт: <b>{acc.username}</b>",
+            f"Баланс: {balance_text}",
+            f"Активных автоответов: {len(auto_replies)}",
+        ]),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
     )
@@ -279,10 +275,7 @@ async def cb_replies(callback: CallbackQuery) -> None:
         return
     lines = [f"• <b>{k}</b> → {v}" for k, v in auto_replies.items()]
     await callback.message.edit_text(
-        "💬 <b>Список автоответов:</b>
-
-" + "
-".join(lines),
+        "💬 <b>Список автоответов:</b>\n\n" + "\n".join(lines),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
     )
@@ -314,8 +307,10 @@ async def state_trigger(message: Message, state: FSMContext) -> None:
     await state.update_data(trigger=trigger)
     await state.set_state(ReplyStates.waiting_for_answer)
     await message.answer(
-        f"Триггер: <b>{trigger}</b>
-Теперь отправь <b>текст автоответа</b>:",
+        "\n".join([
+            f"Триггер: <b>{trigger}</b>",
+            "Теперь отправь <b>текст автоответа</b>:",
+        ]),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
     )
@@ -334,8 +329,10 @@ async def state_answer(message: Message, state: FSMContext) -> None:
     auto_replies[trigger] = answer
     await state.clear()
     await message.answer(
-        f"✅ Сохранено:
-<b>{trigger}</b> → {answer}",
+        "\n".join([
+            "✅ Сохранено:",
+            f"<b>{trigger}</b> → {answer}",
+        ]),
         parse_mode="HTML",
         reply_markup=get_main_menu(),
     )
