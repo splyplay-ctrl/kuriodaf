@@ -106,7 +106,7 @@ def funpay_worker() -> None:
     funpay_account = acc
     balance_text = get_balance_safe(acc)
     notify_admin_sync(
-        f"✅ FunPay подключён: {acc.username}
+        f"✅ FunPay подключён: {acc.username}\n.
 "
         f"Баланс: {balance_text}"
     )
