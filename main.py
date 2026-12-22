@@ -1,8 +1,9 @@
 import asyncio
 import logging
 import os
+import re
 import threading
-from typing import Dict
+from typing import Any, Dict, Set
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
@@ -25,18 +26,17 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-auto_replies: Dict[str, str] = {
-    "привет": "Привет! Сейчас отвечу, напиши свой вопрос по заказу.",
-    "цена": "Актуальная цена указана в карточке лота.",
-}
+greeting_template: str = (
+    "Здравствуйте, [namebuy]! Я скоро отвечу, напишите пока детали заказа."
+)
+welcomed_chats: Set[int] = set()
 
 funpay_account: Account | None = None
 loop: asyncio.AbstractEventLoop | None = None
 
 
-class ReplyStates(StatesGroup):
-    waiting_for_trigger = State()
-    waiting_for_answer = State()
+class GreetingStates(StatesGroup):
+    waiting_for_template = State()
 
 
 def is_admin(user_id: int | None) -> bool:
@@ -48,11 +48,10 @@ def get_main_menu() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="📊 Статус FunPay", callback_data="status"),
-                InlineKeyboardButton(text="💬 Автоответы", callback_data="replies"),
+                InlineKeyboardButton(text="✏️ Приветствие", callback_data="edit_greeting"),
             ],
             [
-                InlineKeyboardButton(text="➕ Добавить ответ", callback_data="add_reply"),
-                InlineKeyboardButton(text="🗑 Удалить ответ", callback_data="del_menu"),
+                InlineKeyboardButton(text="🔄 Сброс чатов", callback_data="reset_chats"),
             ],
         ]
     )
@@ -66,27 +65,59 @@ def get_back_menu() -> InlineKeyboardMarkup:
     )
 
 
-def get_delete_menu() -> InlineKeyboardMarkup:
-    buttons = [
-        [InlineKeyboardButton(text=f"❌ {key}", callback_data=f"del:{key[:40]}")]
-        for key in list(auto_replies.keys())
-    ]
-    buttons.append([InlineKeyboardButton(text="◀️ В меню", callback_data="menu")])
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+def format_greeting(template: str, buyer_name: str) -> str:
+    result = template.replace("[namebuy]", buyer_name)
+    result = result.replace("[ник]", buyer_name)
+    return result
+
+
+def _extract_balance_from_obj(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    if isinstance(obj, (int, float)):
+        return f"{obj} ₽"
+    if isinstance(obj, dict):
+        parts = []
+        for k, v in obj.items():
+            parts.append(f"{k}: {v}")
+        return ", ".join(parts) if parts else None
+    for attr in ("total_rub", "rub", "balance", "amount", "value"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, (int, float)):
+            return f"{val} ₽"
+    return None
 
 
 def get_balance_safe(acc: Account) -> str:
-    bal = getattr(acc, "balance", None)
-    if bal is not None:
-        return f"{bal} ₽"
+    """Пробует достать баланс из разных версий FunPayAPI без падения."""
+    for attr in ("balance", "rub_balance", "balance_rub"):
+        val = getattr(acc, attr, None)
+        parsed = _extract_balance_from_obj(val)
+        if parsed:
+            return parsed
+
     get_bal = getattr(acc, "get_balance", None)
     if callable(get_bal):
-        try:
-            res = get_bal()
-            return f"{res} ₽" if res is not None else "недоступен"
-        except Exception:
-            return "недоступен"
-    return "недоступен"
+        for call in (
+            lambda: get_bal(),
+            lambda: get_bal(getattr(acc, "id", None)),
+        ):
+            try:
+                res = call()
+                parsed = _extract_balance_from_obj(res)
+                if parsed:
+                    return parsed
+            except Exception:
+                continue
+
+    # Резервный парсинг со страницы аккаунта/финансов, если html доступен
+    html = getattr(acc, "html", None)
+    if isinstance(html, str) and html:
+        match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:₽|RUB|руб)", html)
+        if match:
+            return f"{match.group(1)} ₽"
+
+    return "недоступен (проверь в кабинете FunPay)"
 
 
 def notify_admin_sync(text: str) -> None:
@@ -117,19 +148,22 @@ def funpay_worker() -> None:
             if msg.author_id == acc.id:
                 continue
 
-            text_lower = (msg.text or "").strip().lower()
-            reply = auto_replies.get(text_lower)
-            if reply:
-                acc.send_message(msg.chat_id, reply)
+            chat_id = msg.chat_id
+            buyer_name = msg.author or "покупатель"
+
+            if chat_id not in welcomed_chats:
+                welcomed_chats.add(chat_id)
+                reply_text = format_greeting(greeting_template, buyer_name)
+                acc.send_message(chat_id, reply_text)
                 notify_admin_sync(
                     "\n".join([
-                        f"🤖 Автоответ в чате с {msg.author}:",
+                        f"👋 Первый контакт в чате с {buyer_name}:",
                         f"Клиент: {msg.text}",
-                        f"Бот: {reply}",
+                        f"Бот: {reply_text}",
                     ])
                 )
             else:
-                notify_admin_sync(f"✉️ Новое сообщение от {msg.author}: {msg.text}")
+                notify_admin_sync(f"✉️ Новое сообщение от {buyer_name}: {msg.text}")
 
         elif event.type is enums.EventTypes.NEW_ORDER:
             order = event.order
@@ -149,75 +183,26 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         return
     await state.clear()
     await message.answer(
-        "Панель управления FunPay-помощником:",
-        reply_markup=get_main_menu(),
-    )
-
-
-@dp.message(Command("status"))
-async def cmd_status(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-    if funpay_account is None:
-        await message.answer("FunPay ещё подключается...", reply_markup=get_back_menu())
-        return
-    acc = await asyncio.to_thread(funpay_account.get)
-    balance_text = await asyncio.to_thread(get_balance_safe, acc)
-    await message.answer(
         "\n".join([
-            f"Аккаунт: {acc.username}",
-            f"Баланс: {balance_text}",
-            f"Активных автоответов: {len(auto_replies)}",
+            "Панель управления FunPay-помощником:",
+            f"Текущее приветствие: {greeting_template}",
+            "Переменные: [namebuy] (имя покупателя)",
         ]),
-        reply_markup=get_back_menu(),
-    )
-
-
-@dp.message(Command("replies"))
-async def cmd_replies(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-    if not auto_replies:
-        await message.answer("Автоответчиков пока нет.", reply_markup=get_back_menu())
-        return
-    lines = [f"• <b>{k}</b> → {v}" for k, v in auto_replies.items()]
-    await message.answer(
-        "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=get_back_menu(),
-    )
-
-
-@dp.message(Command("set_reply"))
-async def cmd_set_reply(message: Message) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-    payload = (message.text or "").replace("/set_reply", "", 1).strip()
-    if "|" not in payload:
-        await message.answer("Формат: /set_reply триггер | текст ответа")
-        return
-    key, value = [part.strip() for part in payload.split("|", 1)]
-    if not key or not value:
-        await message.answer("Укажи и триггер, и текст ответа.")
-        return
-    auto_replies[key.lower()] = value
-    await message.answer(
-        f"Сохранено: <b>{key.lower()}</b> → {value}",
-        parse_mode="HTML",
         reply_markup=get_main_menu(),
     )
 
 
-@dp.message(Command("del_reply"))
-async def cmd_del_reply(message: Message) -> None:
+@dp.message(Command("set_greeting"))
+async def cmd_set_greeting(message: Message) -> None:
+    global greeting_template
     if not message.from_user or not is_admin(message.from_user.id):
         return
-    key = (message.text or "").replace("/del_reply", "", 1).strip().lower()
-    if key in auto_replies:
-        del auto_replies[key]
-        await message.answer(f"Удалено: {key}", reply_markup=get_main_menu())
-    else:
-        await message.answer("Такого триггера нет.", reply_markup=get_main_menu())
+    text = (message.text or "").replace("/set_greeting", "", 1).strip()
+    if not text:
+        await message.answer("Формат: /set_greeting Здравствуйте, [namebuy]! Скоро отвечу.")
+        return
+    greeting_template = text
+    await message.answer(f"✅ Приветствие обновлено:\n{greeting_template}", reply_markup=get_main_menu())
 
 
 @dp.callback_query(F.data == "menu")
@@ -227,7 +212,11 @@ async def cb_menu(callback: CallbackQuery, state: FSMContext) -> None:
         return
     await state.clear()
     await callback.message.edit_text(
-        "Панель управления FunPay-помощником:",
+        "\n".join([
+            "Панель управления FunPay-помощником:",
+            f"Текущее приветствие: {greeting_template}",
+            "Переменные: [namebuy] (имя покупателя)",
+        ]),
         reply_markup=get_main_menu(),
     )
     await callback.answer()
@@ -239,10 +228,7 @@ async def cb_status(callback: CallbackQuery) -> None:
         await callback.answer("Нет доступа", show_alert=True)
         return
     if funpay_account is None:
-        await callback.message.edit_text(
-            "FunPay ещё подключается...",
-            reply_markup=get_back_menu(),
-        )
+        await callback.message.edit_text("FunPay ещё подключается...", reply_markup=get_back_menu())
         await callback.answer()
         return
     acc = await asyncio.to_thread(funpay_account.get)
@@ -253,7 +239,7 @@ async def cb_status(callback: CallbackQuery) -> None:
             "",
             f"Аккаунт: <b>{acc.username}</b>",
             f"Баланс: {balance_text}",
-            f"Активных автоответов: {len(auto_replies)}",
+            f"Приветствие отправлено в чатов: {len(welcomed_chats)}",
         ]),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
@@ -261,135 +247,65 @@ async def cb_status(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-@dp.callback_query(F.data == "replies")
-async def cb_replies(callback: CallbackQuery) -> None:
+@dp.callback_query(F.data == "edit_greeting")
+async def cb_edit_greeting(callback: CallbackQuery, state: FSMContext) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    if not auto_replies:
-        await callback.message.edit_text(
-            "Автоответчиков пока нет.",
-            reply_markup=get_back_menu(),
-        )
-        await callback.answer()
-        return
-    lines = [f"• <b>{k}</b> → {v}" for k, v in auto_replies.items()]
+    await state.set_state(GreetingStates.waiting_for_template)
     await callback.message.edit_text(
-        "💬 <b>Список автоответов:</b>\n\n" + "\n".join(lines),
-        parse_mode="HTML",
-        reply_markup=get_back_menu(),
-    )
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "add_reply")
-async def cb_add_reply(callback: CallbackQuery, state: FSMContext) -> None:
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await state.set_state(ReplyStates.waiting_for_trigger)
-    await callback.message.edit_text(
-        "Отправь <b>триггер</b> (слово или фразу, на которую будет отвечать бот):",
-        parse_mode="HTML",
-        reply_markup=get_back_menu(),
-    )
-    await callback.answer()
-
-
-@dp.message(ReplyStates.waiting_for_trigger, F.text)
-async def state_trigger(message: Message, state: FSMContext) -> None:
-    if not message.from_user or not is_admin(message.from_user.id):
-        return
-    trigger = message.text.strip().lower()
-    if not trigger:
-        await message.answer("Триггер не может быть пустым. Попробуй ещё раз.")
-        return
-    await state.update_data(trigger=trigger)
-    await state.set_state(ReplyStates.waiting_for_answer)
-    await message.answer(
         "\n".join([
-            f"Триггер: <b>{trigger}</b>",
-            "Теперь отправь <b>текст автоответа</b>:",
+            "Отправь новый текст приветствия.",
+            "Доступная переменная: <code>[namebuy]</code>",
+            "",
+            f"Сейчас: <code>{greeting_template}</code>",
         ]),
         parse_mode="HTML",
         reply_markup=get_back_menu(),
     )
+    await callback.answer()
 
 
-@dp.message(ReplyStates.waiting_for_answer, F.text)
-async def state_answer(message: Message, state: FSMContext) -> None:
+@dp.message(GreetingStates.waiting_for_template, F.text)
+async def state_greeting(message: Message, state: FSMContext) -> None:
+    global greeting_template
     if not message.from_user or not is_admin(message.from_user.id):
         return
-    data = await state.get_data()
-    trigger = data.get("trigger", "")
-    answer = message.text.strip()
-    if not answer:
-        await message.answer("Текст ответа не может быть пустым. Попробуй ещё раз.")
+    new_text = message.text.strip()
+    if not new_text:
+        await message.answer("Текст не может быть пустым.")
         return
-    auto_replies[trigger] = answer
+    greeting_template = new_text
     await state.clear()
+    preview = format_greeting(greeting_template, "Buyer")
     await message.answer(
         "\n".join([
-            "✅ Сохранено:",
-            f"<b>{trigger}</b> → {answer}",
+            "✅ Приветствие сохранено:",
+            f"Шаблон: {greeting_template}",
+            f"Пример: {preview}",
         ]),
-        parse_mode="HTML",
         reply_markup=get_main_menu(),
     )
 
 
-@dp.callback_query(F.data == "del_menu")
-async def cb_del_menu(callback: CallbackQuery) -> None:
+@dp.callback_query(F.data == "reset_chats")
+async def cb_reset_chats(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа", show_alert=True)
         return
-    if not auto_replies:
-        await callback.message.edit_text(
-            "Удалять нечего — список автоответов пуст.",
-            reply_markup=get_back_menu(),
-        )
-        await callback.answer()
-        return
+    welcomed_chats.clear()
+    await callback.answer("Список приветствованных чатов очищен", show_alert=True)
     await callback.message.edit_text(
-        "Выбери триггер для удаления:",
-        reply_markup=get_delete_menu(),
+        "Список чатов сброшен. При следующем сообщении покупатели снова получат приветствие.",
+        reply_markup=get_back_menu(),
     )
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("del:"))
-async def cb_del_item(callback: CallbackQuery) -> None:
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    key_prefix = callback.data.split("del:", 1)[1]
-    target_key = next((k for k in auto_replies if k.startswith(key_prefix)), None)
-    if target_key:
-        del auto_replies[target_key]
-        await callback.answer(f"Удалено: {target_key}")
-    else:
-        await callback.answer("Триггер не найден")
-
-    if not auto_replies:
-        await callback.message.edit_text(
-            "Все автоответы удалены.",
-            reply_markup=get_back_menu(),
-        )
-    else:
-        await callback.message.edit_text(
-            "Выбери триггер для удаления:",
-            reply_markup=get_delete_menu(),
-        )
 
 
 @dp.message(F.text)
 async def fallback(message: Message) -> None:
     if not message.from_user or not is_admin(message.from_user.id):
         return
-    await message.answer(
-        "Используй кнопки меню или /start.",
-        reply_markup=get_main_menu(),
-    )
+    await message.answer("Используй кнопки меню или /start.", reply_markup=get_main_menu())
 
 
 async def main() -> None:
